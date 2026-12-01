@@ -103,6 +103,18 @@ int main(int argumentCount, char** arguments)
 		invalid = snapshot;
 		invalid["Format"] = 999;
 		Rejects([&] { restored.Deserialize(invalid); }, "unknown scene format rejected");
+		invalid = snapshot;
+		invalid["NextID"] = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1;
+		Rejects([&] { restored.Deserialize(invalid); }, "overflowing NextID rejected");
+		invalid = snapshot;
+		invalid["Entities"][0]["Script"] = 42;
+		Rejects([&] { restored.Deserialize(invalid); }, "non-string Script rejected");
+		Rejects([&] { ReadJson(outputDirectory / "DoesNotExist.json"); }, "missing JSON rejected before file_size");
+		Rejects([&] { ReadJson(outputDirectory); }, "directory JSON read rejected");
+		Rejects([&] { AtomicWrite(outputDirectory, "oops"); }, "AtomicWrite refuses directory overwrite");
+		Rejects([&] { scene.ApplyCommands(Json::array({42})); }, "non-object scene command rejected");
+		Rejects([&] { scene.ApplyCommands(Json::array({{{"Operation", "Create"}, {"Name", 99}}})); },
+				"non-string Create Name rejected");
 		Rejects([&] { scene.ApplyCommands(Json::array({{{"Operation", "NotImplemented"}}})); },
 				"unsupported agent operations reject explicitly");
 		Rejects([&] { scene.ApplyCommands(Json::array({{{"Operation", "Destroy"}, {"ID", 2.1}}})); },
@@ -224,6 +236,9 @@ int main(int argumentCount, char** arguments)
 		Check(prefabID != modelID && modelScene.GetEntity(prefabID).ModelAsset == "ModelFixtures/Materials.glb",
 			  "prefab preserves model with fresh entity identity");
 		auto prefabCheckpoint = modelScene.Serialize();
+		auto prefabWithID = prefabCheckpoint["Entities"][0];
+		Rejects([&] { modelScene.SpawnPrefab(prefabWithID); }, "prefab rejects conflicting ID field");
+		Check(modelScene.Serialize() == prefabCheckpoint, "rejected ID prefab leaves scene unchanged");
 		modelPrefab["Model"]["Asset"] = "../Outside.glb";
 		Rejects([&] { modelScene.SpawnPrefab(modelPrefab); }, "prefab rejects malformed model asset");
 		Check(modelScene.Serialize() == prefabCheckpoint, "invalid model prefab rolls back entity and ID allocation");
@@ -254,27 +269,106 @@ int main(int argumentCount, char** arguments)
 		featureScene.Load(root / "Scenes/FeatureTest.bwscene");
 		Check(featureScene.GetEntity(2).ModelAsset == "ModelFixtures/Materials.glb",
 			  "feature scene contains editable model component");
+		Check(featureScene.GetEntity(3).Physics.Enabled &&
+				  featureScene.GetEntity(3).Physics.Shape == PhysicsShape::Capsule &&
+				  featureScene.GetEntity(3).Physics.Motion == PhysicsMotion::Dynamic,
+			  "feature scene contains editable physics component");
+		auto physCheckpoint = featureScene.Serialize();
+		featureScene.ApplyCommands(Json::array(
+			{Json{{"Operation", "SetPhysics"},
+				  {"ID", 2},
+				  {"Physics", {{"Enabled", true}, {"Shape", "Sphere"}, {"Radius", 0.75}, {"Mass", 12.0}}}},
+			 Json{{"Operation", "SetTransform"},
+				  {"ID", 2},
+				  {"Transform", {{"Translation", {4, 5, 6}}, {"Rotation", {0, 0, 0}}, {"Scale", {1, 1, 1}}}}}}));
+		Check(featureScene.GetEntity(2).Physics.Enabled &&
+				  featureScene.GetEntity(2).Physics.Shape == PhysicsShape::Sphere &&
+				  featureScene.GetEntity(2).Transform.Translation.x == 4.0f,
+			  "SetPhysics and SetTransform preserve each other");
+		Rejects(
+			[&]
+			{
+				featureScene.ApplyCommands(
+					Json::array({{{"Operation", "SetPhysics"}, {"ID", 2}, {"Physics", {{"Shape", "TriangleSoup"}}}},
+								 {{"Operation", "SetPhysics"}, {"ID", 2}, {"Physics", {{"Mass", 50.0}}}}}));
+			},
+			"unsupported physics shape rejects explicitly");
+		Rejects(
+			[&]
+			{
+				featureScene.ApplyCommands(
+					Json::array({{{"Operation", "SetPhysics"}, {"ID", 2}, {"Physics", {{"Mass", -10.0}}}}}));
+			},
+			"negative physics mass rejected");
+		featureScene.Deserialize(physCheckpoint);
+		Check(featureScene.Serialize() == physCheckpoint, "physics scene roundtrip restores cleanly");
+		SnowFieldConfig luaSnowConfig;
+		luaSnowConfig.Resolution = 64;
+		luaSnowConfig.WorldExtent = 64.0f;
+		luaSnowConfig.BaseDepth = 0.5f;
+		luaSnowConfig.MaxDepth = 1.5f;
+		SnowField featureSnow(luaSnowConfig);
 		std::ifstream scriptFile(root / "Scenes/FeatureTest.lua");
 		std::string script((std::istreambuf_iterator<char>(scriptFile)), {});
 		std::string error;
-		ScriptRuntime runtime(featureScene);
+		ScriptRuntime runtime(featureScene, &featureSnow);
 		Check(runtime.Execute(script, error), "entire Lua API feature scene: " + error);
+		Check(featureSnow.GetActiveTrackCount() > 0 && featureSnow.Sample({0.0f, 0.0f}).EffectiveDepth < 0.5f &&
+				  featureSnow.Sample({3.0f, 3.0f}).EffectiveDepth < 0.5f &&
+				  featureSnow.Sample({0.0f, -2.0f}).Compression > 0.05f,
+			  "Lua snow stamping, segment stamping, and melting mutate bound snowfield");
+		Check(featureScene.GetRenderSettings().WindVelocity.x == 4.5f &&
+				  featureScene.GetRenderSettings().SnowfallIntensity == 0.85f,
+			  "Lua wind and snowfall updates mutate render settings");
 		Check(runtime.Update(0.25, error), "Lua update callback");
 		auto ids = featureScene.GetEntities();
 		Check(featureScene.GetEntity(ids.back()).Transform.Translation.x == 0.25f, "Lua update changes scene");
 		Check(!runtime.Update(-1, error), "invalid timestep rejected");
 		Check(!runtime.Update(std::numeric_limits<double>::quiet_NaN(), error), "NaN timestep rejected");
-		for (const auto& source :
-			 {"Engine.SetPosition(9999, 1, 2, 3)", "Engine.CreateEntity('rolled back'); error('failure')",
-			  "Engine.SetPosition(1, 0/0, 0, 0)", "Engine.CreateEntity('loop'); while true do end",
-			  "Engine.CreateEntity('')", "local excessive = string.rep('a', 32 * 1024 * 1024)"})
+		for (const auto& source : {"Engine.SetPosition(9999, 1, 2, 3)",
+								   "Engine.CreateEntity('rolled back'); error('failure')",
+								   "Engine.CreateEntity(123)",
+								   "local id = Engine.CreateEntity('ok'); Engine.Rename(id, 456)",
+								   "Engine.SetPosition(1, 0/0, 0, 0)",
+								   "Engine.CreateEntity('loop'); while true do end",
+								   "Engine.CreateEntity('')",
+								   "local excessive = string.rep('a', 32 * 1024 * 1024)",
+								   "Engine.SetScale(1, 0, 1, 1)",
+								   "Engine.SetRotation(1, 0/0, 0, 0)",
+								   "Engine.StampSnow(0, 0, 1.5, 0.3); Engine.SetWind(4, 0, 0); error('snow rollback')",
+								   "Engine.StampSnow(0, 0, 1.5, 0.3); Engine.StampSnow(0, 0, -1, 0.2)",
+								   "Engine.MeltSnow(0, 0, 1, -5, 0.5)",
+								   "Engine.StampSnowSegment(0, 0, 1, 1, -0.5, 0.2)",
+								   "Engine.StepSnowWeather(1.0, 0.5, 2.0)",
+								   "Engine.StepSnowWeather(-0.5, 0.1)",
+								   "Engine.GetPosition(9999)",
+								   "Engine.GetRotation(9999)",
+								   "Engine.GetScale(9999)",
+								   "Engine.SetWind(500, 0, 0)",
+								   "Engine.SetSnowfall(-0.2)",
+								   "Engine.StampSnow(0, 0, 1.5, 0.3); while true do end"})
+		{
+			Scene test = featureScene;
+			SnowField testSnow = featureSnow.Snapshot();
+			auto before = test.Serialize();
+			auto beforeSnow = featureSnow.Snapshot();
+			ScriptRuntime failing(test, &testSnow);
+			Check(!failing.Execute(source, error), "Lua invalid input or instruction budget rejected");
+			Check(test.Serialize() == before, "Lua error rolls back scene mutations");
+			Check(testSnow == beforeSnow, "Lua error rolls back snowfield mutations");
+			Check(!failing.Update(0.1, error), "faulted Lua runtime cannot continue");
+		}
+		for (const auto& missingSnowOp :
+			 {"Engine.SetWind(2, 0, 0); return Engine.GetSnowDepth(0, 0)", "Engine.StampSnow(0, 0, 1, 0.2)",
+			  "Engine.MeltSnow(0, 0, 1, 10, 0.5)", "Engine.GetSnowCompression(0, 0)", "Engine.GetSnowSpeedFactor(0, 0)",
+			  "Engine.GetSnowIce(0, 0)", "Engine.GetSnowFriction(0, 0)",
+			  "Engine.StampSnowSegment(0, 0, 1, 1, 0.5, 0.2)", "Engine.StepSnowWeather(0.1, 0.2)"})
 		{
 			Scene test = featureScene;
 			auto before = test.Serialize();
-			ScriptRuntime failing(test);
-			Check(!failing.Execute(source, error), "Lua invalid input or instruction budget rejected");
-			Check(test.Serialize() == before, "Lua error rolls back scene mutations");
-			Check(!failing.Update(0.1, error), "faulted Lua runtime cannot continue");
+			ScriptRuntime noSnow(test);
+			Check(!noSnow.Execute(missingSnowOp, error), "snow Lua call rejects cleanly without bound snowfield");
+			Check(test.Serialize() == before, "missing snowfield error rolls back prior weather mutations");
 		}
 		Scene sandboxScene;
 		ScriptRuntime sandbox(sandboxScene);
@@ -282,7 +376,7 @@ int main(int argumentCount, char** arguments)
 							  "and loadfile == nil and pcall == nil and xpcall == nil)",
 							  error),
 			  "sandbox restricts host access and budget interception");
-		Check(ScriptRuntime::GetAPI().size() == 8, "script API manifest");
+		Check(ScriptRuntime::GetAPI().size() == 25, "script API manifest");
 		RenderSettings renderSettings;
 		Check(RenderSettings::Deserialize(renderSettings.Serialize()).Serialize() == renderSettings.Serialize(),
 			  "renderer settings roundtrip");
@@ -313,8 +407,51 @@ int main(int argumentCount, char** arguments)
 			 {Json{{"Exposure", 0}}, Json{{"Exposure", "one"}}, Json{{"Shadows", 1}}, Json{{"FogDensity", -1}},
 			  Json{{"CameraSize", 0}}, Json{{"SunDirection", {0, 0, 0}}}, Json{{"SunDirection", {0, -1, 0}}},
 			  Json{{"SunDirection", {1e38, 1e38, 0}}}, Json{{"SunDirection", {10000, .02, 0}}},
-			  Json{{"SunRadiance", {-1, 1, 1}}}, Json{{"Unknown", 1}}})
+			  Json{{"SunRadiance", {-1, 1, 1}}}, Json{{"SnowCoverage", 1.5}}, Json{{"SnowfallIntensity", -0.1}},
+			  Json{{"WindVelocity", {200, 0, 0}}}, Json{{"SnowSparkle", 3}}, Json{{"SnowSubsurface", -1}},
+			  Json{{"Unknown", 1}}})
 			Rejects([&] { RenderSettings::Deserialize(settings); }, "invalid renderer property rejected");
+		Scene winterScene;
+		winterScene.ApplyCommands(Json::array({{{"Operation", "SetRendererSettings"},
+												{"Settings",
+												 {{"SnowCoverage", 0.85},
+												  {"SnowfallIntensity", 0.6},
+												  {"WindVelocity", {5.5, -1.0, 2.0}},
+												  {"SnowSparkle", 1.25},
+												  {"SnowSubsurface", 0.9}}}},
+											   {{"Operation", "SetSnowSettings"},
+												{"Settings",
+												 {{"Enabled", true},
+												  {"Resolution", 256},
+												  {"WorldExtent", 256.0},
+												  {"BaseDepth", 0.55},
+												  {"RenderGround", true},
+												  {"TracksAsset", "Tracks/Run.bwsn"}}}}}));
+		Check(winterScene.GetRenderSettings().SnowCoverage == 0.85f &&
+				  winterScene.GetRenderSettings().SnowfallIntensity == 0.6f &&
+				  winterScene.GetRenderSettings().WindVelocity.x == 5.5f && winterScene.GetSnowSettings().Enabled &&
+				  winterScene.GetSnowSettings().Resolution == 256 && winterScene.GetSnowSettings().RenderGround &&
+				  winterScene.GetSnowSettings().TracksAsset == "Tracks/Run.bwsn",
+			  "winter render and snowfield settings update via agent commands");
+		auto winterSnapshot = winterScene.Serialize();
+		Scene winterRestored;
+		winterRestored.Deserialize(winterSnapshot);
+		Check(winterRestored.Serialize() == winterSnapshot, "winter scene settings roundtrip");
+		Rejects(
+			[&]
+			{
+				winterScene.ApplyCommands(Json::array(
+					{{{"Operation", "SetSnowSettings"}, {"Settings", {{"Resolution", 512}}}},
+					 {{"Operation", "SetSnowSettings"}, {"Settings", {{"TracksAsset", "../Escape.bwsn"}}}}}));
+			},
+			"invalid snow tracks path rejects batch");
+		Check(winterScene.Serialize() == winterSnapshot, "invalid snow settings batch rolls back");
+		Rejects([&] { SceneSnowSettings::Deserialize(Json{{"Resolution", 128.5}}); },
+				"fractional snow resolution rejected");
+		Rejects([&] { SceneSnowSettings::Deserialize(Json{{"RenderGround", 123}}); },
+				"non-boolean RenderGround rejected");
+		Rejects([&] { SceneSnowSettings::Deserialize(Json{{"TracksAsset", "Tracks/Bad.json"}}); },
+				"non-.bwsn snow tracks extension rejected");
 		Rejects([&] { renderSettings.GetViewProjection(0); }, "camera rejects zero aspect");
 		Rejects([&] { renderSettings.GetShadowMatrices(0); }, "shadow matrices reject invalid resolution");
 		auto clip = renderSettings.GetViewProjection(1.6f) * glm::vec4(renderSettings.CameraTarget, 1);

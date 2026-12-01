@@ -1,4 +1,5 @@
 #include "RendererVerification.h"
+#include "SnowSandbox.h"
 #include <glm/gtc/packing.hpp>
 #include <algorithm>
 #include <cmath>
@@ -444,6 +445,12 @@ namespace Bellwether
 				  description);
 		};
 		auto invalid = fixture;
+		invalid["draws"][0]["mesh"] = -1;
+		rejectAsset(invalid, "negative mesh index rejects without replacing the loaded world");
+		invalid = fixture;
+		invalid["draws"][0]["color"] = Json::array({1, 0});
+		rejectAsset(invalid, "truncated color array rejects without replacing the loaded world");
+		invalid = fixture;
 		invalid["draws"][0]["color"][0] = 2;
 		rejectAsset(invalid, "out-of-range albedo rejects without replacing the loaded world");
 		invalid = fixture;
@@ -495,6 +502,552 @@ namespace Bellwether
 		if (failed)
 			throw std::runtime_error("Renderer verification failed " + std::to_string(failed) + " checks");
 		std::cout << "BELLWETHER_RENDERER " << report["Checks"].size() << " passed 0 failed\n";
+		report["Snow"] = VerifySnowRenderer(device, world, outputDirectory, fixtureDirectory);
+		return report;
+	}
+
+	Json VerifySnowRenderer(nvrhi::IDevice* device, WorldRenderer& world, const std::filesystem::path& outputDirectory,
+							const std::filesystem::path& fixtureDirectory)
+	{
+		std::filesystem::create_directories(outputDirectory);
+		world.Load(fixtureDirectory);
+		world.ClearSnowField();
+
+		Json report;
+		report["Checks"] = Json::array();
+		size_t failed = 0;
+		auto check = [&](bool condition, const std::string& name)
+		{
+			report["Checks"].push_back({{"Name", name}, {"Passed", condition}});
+			if (!condition)
+				failed++;
+		};
+
+		auto writePpm = [](const std::filesystem::path& path, const Capture& capture, uint32_t width, uint32_t height)
+		{
+			std::ofstream stream(path, std::ios::binary);
+			if (!stream)
+				throw std::runtime_error("Cannot open capture output: " + path.string());
+			stream << "P6\n" << width << ' ' << height << "\n255\n";
+			for (size_t i = 0; i < size_t(width) * height; i++)
+			{
+				const char rgb[3] = {static_cast<char>(capture.Pixels[i * 4 + 0]),
+									 static_cast<char>(capture.Pixels[i * 4 + 1]),
+									 static_cast<char>(capture.Pixels[i * 4 + 2])};
+				stream.write(rgb, 3);
+			}
+		};
+
+		auto linearFinite = [](const Capture& capture) -> bool
+		{
+			for (float value : capture.Linear)
+				if (!std::isfinite(value) || value < 0.0f)
+					return false;
+			return !capture.Linear.empty();
+		};
+
+		auto averageLuma = [](const Capture& capture) -> double
+		{
+			double total = 0.0;
+			const size_t count = capture.Linear.size() / 4;
+			for (size_t i = 0; i < count; i++)
+			{
+				const double r = capture.Linear[i * 4 + 0];
+				const double g = capture.Linear[i * 4 + 1];
+				const double b = capture.Linear[i * 4 + 2];
+				total += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+			}
+			return count ? total / double(count) : 0.0;
+		};
+
+		auto averageBlue = [](const Capture& capture) -> double
+		{
+			double total = 0.0;
+			const size_t count = capture.Linear.size() / 4;
+			for (size_t i = 0; i < count; i++)
+				total += capture.Linear[i * 4 + 2];
+			return count ? total / double(count) : 0.0;
+		};
+
+		auto peakHDR = [](const Capture& capture) -> float
+		{
+			float peak = 0.0f;
+			const size_t count = capture.Linear.size() / 4;
+			for (size_t i = 0; i < count; i++)
+			{
+				peak = std::max(peak, capture.Linear[i * 4 + 0]);
+				peak = std::max(peak, capture.Linear[i * 4 + 1]);
+				peak = std::max(peak, capture.Linear[i * 4 + 2]);
+			}
+			return peak;
+		};
+
+		auto maxByteDelta = [](const Capture& a, const Capture& b) -> uint32_t
+		{
+			uint32_t best = 0;
+			const size_t count = std::min(a.Pixels.size(), b.Pixels.size());
+			for (size_t i = 0; i < count; i += 4)
+			{
+				for (size_t c = 0; c < 3; c++)
+				{
+					const int diff = std::abs(int(a.Pixels[i + c]) - int(b.Pixels[i + c]));
+					best = std::max(best, static_cast<uint32_t>(diff));
+				}
+			}
+			return best;
+		};
+
+		const uint32_t width = 320;
+		const uint32_t height = 180;
+
+		RenderSettings bareSettings;
+		bareSettings.Shadows = true;
+		bareSettings.Exposure = 1.0f;
+		world.SetSettings(bareSettings);
+		world.ClearSnowField();
+		auto bare = RenderCapture(device, world, width, height);
+		check(linearFinite(bare), "bare baseline HDR capture finite");
+		writePpm(outputDirectory / "SnowBare.ppm", bare, width, height);
+
+		SnowFieldConfig snowConfig;
+		snowConfig.Resolution = 256;
+		snowConfig.WorldExtent = 20.0f;
+		snowConfig.MaxDepth = 0.60f;
+		snowConfig.BaseDepth = 0.36f;
+		SnowField snow(snowConfig);
+
+		RenderSettings snowSettings = bareSettings;
+		snowSettings.SnowCoverage = 1.0f;
+		snowSettings.SnowSubsurface = 0.75f;
+		snowSettings.SnowSparkle = 0.0f;
+		snowSettings.SnowfallIntensity = 0.0f;
+		world.SetSettings(snowSettings);
+		world.UpdateSnowField(snow);
+		auto virgin = RenderCapture(device, world, width, height);
+		check(linearFinite(virgin), "virgin snow HDR capture finite");
+		check(virgin.Pixels != bare.Pixels, "virgin snow visibly alters terrain pixels");
+		check(averageLuma(virgin) > averageLuma(bare) * 1.15, "virgin snow increases scene luminance");
+		check(averageBlue(virgin) > averageBlue(bare) * 1.15, "virgin snow shifts winter icy blue luminance upward");
+		writePpm(outputDirectory / "SnowVirgin.ppm", virgin, width, height);
+
+		// Stamp deep sled trail & crater directly under camera target
+		snow.StampSegment(glm::vec2(-8.0f, 0.0f), glm::vec2(8.0f, 0.0f), 1.4f, 0.34f);
+		snow.StampSegment(glm::vec2(0.0f, -8.0f), glm::vec2(0.0f, 8.0f), 1.2f, 0.34f);
+		snow.StampCircle(glm::vec2(0.0f, 0.0f), 2.0f, 0.34f);
+		world.UpdateSnowField(snow);
+		auto tracked = RenderCapture(device, world, width, height);
+		check(linearFinite(tracked), "tracked snow HDR capture finite");
+		check(tracked.Pixels != virgin.Pixels, "stamped snow tracks modify rendered frame");
+		check(maxByteDelta(tracked, virgin) >= 12, "stamped snow track normal/albedo delta is pronounced");
+		check(averageLuma(tracked) < averageLuma(virgin), "carved dark track lowers mean luminance");
+		writePpm(outputDirectory / "SnowTracked.ppm", tracked, width, height);
+
+		// Enable HDR crystal sparkle
+		snowSettings.SnowSparkle = 1.6f;
+		world.SetSettings(snowSettings);
+		auto sparkle = RenderCapture(device, world, width, height);
+		check(linearFinite(sparkle), "sparkle snow HDR capture finite");
+		check(sparkle.Pixels != tracked.Pixels, "snow sparkle modifies rendered pixels");
+		check(peakHDR(sparkle) > peakHDR(tracked), "snow sparkle boosts HDR specular crystal peak");
+		writePpm(outputDirectory / "SnowSparkle.ppm", sparkle, width, height);
+
+		// Verify depth-tested HDR wind-driven snowfall particle pass
+		snowSettings.SnowfallIntensity = 1.0f;
+		snowSettings.WindVelocity = glm::vec3(4.5f, 0.0f, -1.8f);
+		world.SetTimeSeconds(0.0f);
+		world.SetSettings(snowSettings);
+		auto fallT0 = RenderCapture(device, world, width, height);
+		check(linearFinite(fallT0), "snowfall particle pass at t=0 HDR capture finite");
+		check(fallT0.Pixels != sparkle.Pixels, "snowfall particle pass visibly draws snowflakes");
+		writePpm(outputDirectory / "SnowfallT0.ppm", fallT0, width, height);
+
+		world.SetTimeSeconds(1.25f);
+		auto fallT1 = RenderCapture(device, world, width, height);
+		check(linearFinite(fallT1), "snowfall particle pass at t=1.25 HDR capture finite");
+		check(fallT1.Pixels != fallT0.Pixels, "time progression advects falling snow particles");
+		writePpm(outputDirectory / "SnowfallT1.ppm", fallT1, width, height);
+
+		snowSettings.WindVelocity = glm::vec3(-7.5f, 0.0f, 3.0f);
+		world.SetSettings(snowSettings);
+		auto fallWind = RenderCapture(device, world, width, height);
+		check(linearFinite(fallWind), "reversed wind snowfall HDR capture finite");
+		check(fallWind.Pixels != fallT1.Pixels, "wind vector alters snowfall trajectory and streak angle");
+
+		snowSettings.SnowfallIntensity = 0.0f;
+		snowSettings.WindVelocity = glm::vec3(0.0f);
+		world.SetTimeSeconds(0.0f);
+		world.SetSettings(snowSettings);
+		auto fallOff = RenderCapture(device, world, width, height);
+		check(fallOff.Pixels == sparkle.Pixels, "zero SnowfallIntensity disables particle pass cleanly");
+
+		// Verify external depth.u8 / ice.u8 track bridge load
+		const std::filesystem::path bridgeDir = outputDirectory / "BridgeWorld";
+		std::filesystem::remove_all(bridgeDir);
+		std::filesystem::copy(fixtureDirectory, bridgeDir,
+							  std::filesystem::copy_options::recursive |
+								  std::filesystem::copy_options::overwrite_existing);
+		std::vector<uint8_t> depthBytes(256u * 256u, 255u);
+		std::vector<uint8_t> iceBytes(256u * 256u, 0u);
+		for (uint32_t y = 123; y < 144; y++)
+		{
+			for (uint32_t x = 125; x < 130; x++)
+			{
+				const size_t idx = size_t(y) * 256u + x;
+				depthBytes[idx] = 28u;
+				iceBytes[idx] = 230u;
+			}
+		}
+		{
+			std::ofstream depthStream(bridgeDir / "depth.u8", std::ios::binary);
+			depthStream.write(reinterpret_cast<const char*>(depthBytes.data()),
+							  static_cast<std::streamsize>(depthBytes.size()));
+			std::ofstream iceStream(bridgeDir / "ice.u8", std::ios::binary);
+			iceStream.write(reinterpret_cast<const char*>(iceBytes.data()),
+							static_cast<std::streamsize>(iceBytes.size()));
+		}
+		bool rejectedMissingSnowSize = false;
+		try
+		{
+			world.Load(bridgeDir);
+		}
+		catch (const std::runtime_error&)
+		{
+			rejectedMissingSnowSize = true;
+		}
+		check(rejectedMissingSnowSize, "depth.u8 without snow_size in world.json rejects cleanly");
+		auto bridgeManifest = ReadJson(bridgeDir / "world.json");
+		bridgeManifest["snow_size"] = 256;
+		AtomicWrite(bridgeDir / "world.json", bridgeManifest.dump(2));
+		world.Load(bridgeDir);
+		snowSettings.SnowSparkle = 0.0f;
+		world.SetSettings(snowSettings);
+		auto bridged = RenderCapture(device, world, width, height);
+		check(linearFinite(bridged), "bridged depth.u8/ice.u8 capture finite");
+		check(bridged.Pixels != virgin.Pixels, "bridged depth.u8/ice.u8 track renders distinct ice trail");
+		writePpm(outputDirectory / "SnowBridge.ppm", bridged, width, height);
+		std::filesystem::remove_all(bridgeDir);
+
+		// Verify WorldRenderer::LoadScene with SnowSettings.Enabled + RenderGround + .bwsn TracksAsset + rollback
+		{
+			const std::filesystem::path sceneDir = outputDirectory / "SnowSceneTemp";
+			std::filesystem::remove_all(sceneDir);
+			std::filesystem::create_directories(sceneDir / "Tracks");
+
+			SceneSnowSettings sceneSnowCfg;
+			sceneSnowCfg.Enabled = true;
+			sceneSnowCfg.RenderGround = true;
+			sceneSnowCfg.Resolution = 128;
+			sceneSnowCfg.WorldExtent = 64.0f;
+			sceneSnowCfg.BaseDepth = 0.48f;
+			sceneSnowCfg.MaxDepth = 1.5f;
+
+			SnowField authoredSnow(sceneSnowCfg.ToFieldConfig());
+			authoredSnow.StampSegment({-8.0f, 0.0f}, {8.0f, 0.0f}, 1.4f, 0.40f);
+			authoredSnow.StampSegment({0.0f, -8.0f}, {0.0f, 8.0f}, 1.1f, 0.36f);
+			authoredSnow.ApplyHeatSource({-4.0f, 4.0f}, 2.2f, 18.0f, 0.8f);
+			authoredSnow.StepWeather(1.5f, 0.0f, {0.0f, 0.0f}, -15.0f);
+			authoredSnow.SaveTracks(sceneDir / "Tracks/Trail.bwsn");
+
+			RenderSettings sceneRender;
+			sceneRender.Shadows = true;
+			sceneRender.CameraTarget = {0.0f, 0.0f, 0.0f};
+			sceneRender.CameraSize = 20.0f;
+			sceneRender.SnowCoverage = 1.0f;
+			sceneRender.SnowSparkle = 0.6f;
+			sceneRender.SnowSubsurface = 0.8f;
+			sceneRender.SnowfallIntensity = 0.35f;
+			sceneRender.WindVelocity = {4.0f, 0.0f, -1.5f};
+
+			Scene virginScene;
+			virginScene.SetRenderSettings(sceneRender);
+			virginScene.SetSnowSettings(sceneSnowCfg);
+			world.LoadScene(virginScene, sceneDir);
+			auto sceneVirgin = RenderCapture(device, world, width, height);
+			check(linearFinite(sceneVirgin) && world.HasSnowField() && world.GetDrawCount() >= 1,
+				  "LoadScene builds synthetic RenderGround snow surface");
+
+			Scene trackedScene = virginScene;
+			sceneSnowCfg.TracksAsset = "Tracks/Trail.bwsn";
+			trackedScene.SetSnowSettings(sceneSnowCfg);
+			world.LoadScene(trackedScene, sceneDir);
+			auto sceneTracked = RenderCapture(device, world, width, height);
+			check(linearFinite(sceneTracked) && sceneTracked.Pixels != sceneVirgin.Pixels &&
+					  averageLuma(sceneTracked) > 0.35,
+				  "LoadScene loads .bwsn TracksAsset and renders distinct snow trails");
+			writePpm(outputDirectory / "SnowScene.ppm", sceneTracked, width, height);
+
+			const size_t drawCountBefore = world.GetDrawCount();
+			auto tryRejectedLoad = [&](const std::string& badAsset)
+			{
+				try
+				{
+					Scene bad = trackedScene;
+					auto badSnow = bad.GetSnowSettings();
+					badSnow.TracksAsset = badAsset;
+					bad.SetSnowSettings(badSnow);
+					world.LoadScene(bad, sceneDir);
+					return false;
+				}
+				catch (const std::exception&)
+				{
+					return true;
+				}
+			};
+			check(tryRejectedLoad("Tracks/Missing.bwsn"), "LoadScene rejects missing .bwsn TracksAsset");
+			{
+				std::ofstream corrupt(sceneDir / "Tracks/Corrupt.bwsn", std::ios::binary);
+				corrupt << "BWSN_CORRUPT";
+			}
+			check(tryRejectedLoad("Tracks/Corrupt.bwsn"), "LoadScene rejects corrupt .bwsn TracksAsset");
+			check(tryRejectedLoad("../Escape.bwsn"), "scene pipeline rejects path-escaping .bwsn TracksAsset");
+			auto afterReject = RenderCapture(device, world, width, height);
+			check(world.GetDrawCount() == drawCountBefore && afterReject.Pixels == sceneTracked.Pixels,
+				  "rejected LoadScene snow asset preserves previous GPU scene and snowfield");
+			std::filesystem::remove_all(sceneDir);
+		}
+
+		// Verify clean recovery when clearing snowfield back to bare baseline
+		world.Load(fixtureDirectory);
+		world.ClearSnowField();
+		world.SetSettings(bareSettings);
+		auto recovered = RenderCapture(device, world, width, height);
+		check(recovered.Pixels == bare.Pixels, "ClearSnowField restores exact bare terrain rendering");
+
+		report["BareLuma"] = averageLuma(bare);
+		report["VirginLuma"] = averageLuma(virgin);
+		report["TrackedLuma"] = averageLuma(tracked);
+		report["TrackedPeakHDR"] = peakHDR(tracked);
+		report["SparklePeakHDR"] = peakHDR(sparkle);
+		report["Failed"] = failed;
+		AtomicWrite(outputDirectory / "Snow.json", report.dump(2));
+		if (failed)
+			throw std::runtime_error("Snow renderer verification failed " + std::to_string(failed) + " checks");
+		std::cout << "BELLWETHER_SNOW " << report["Checks"].size() << " passed 0 failed\n";
+		return report;
+	}
+
+	Json VerifySnowSandbox(nvrhi::IDevice* device, WorldRenderer& world, const std::filesystem::path& outputDirectory)
+	{
+		std::filesystem::create_directories(outputDirectory);
+		constexpr uint32_t width = 640, height = 400;
+		Json report = Json::object();
+		report["Checks"] = Json::array();
+		unsigned failed = 0;
+
+		auto check = [&](bool passed, const std::string& label)
+		{
+			report["Checks"].push_back({{"Name", label}, {"Passed", passed}});
+			if (!passed)
+			{
+				++failed;
+				std::cerr << "SNOW_SANDBOX_FAIL " << label << '\n';
+			}
+		};
+
+		auto averageLuma = [](const Capture& capture) -> double
+		{
+			double total = 0.0;
+			const size_t pixels = capture.Pixels.size() / 4;
+			for (size_t i = 0; i < pixels; ++i)
+			{
+				const size_t o = i * 4;
+				total += (0.2126 * capture.Pixels[o] + 0.7152 * capture.Pixels[o + 1] + 0.0722 * capture.Pixels[o + 2]) /
+						 255.0;
+			}
+			return pixels ? total / static_cast<double>(pixels) : 0.0;
+		};
+
+		auto changedPixelCount = [](const Capture& a, const Capture& b) -> size_t
+		{
+			if (a.Pixels.size() != b.Pixels.size())
+				return a.Pixels.size();
+			size_t changed = 0;
+			const size_t pixels = a.Pixels.size() / 4;
+			for (size_t i = 0; i < pixels; ++i)
+			{
+				const size_t o = i * 4;
+				if (a.Pixels[o] != b.Pixels[o] || a.Pixels[o + 1] != b.Pixels[o + 1] || a.Pixels[o + 2] != b.Pixels[o + 2])
+					++changed;
+			}
+			return changed;
+		};
+
+		auto syncWorld = [&](const SnowSandbox& sandbox)
+		{
+			world.UpdateSnowField(sandbox.GetSnowField());
+			for (const auto& inst : sandbox.GetDynamicInstances())
+				world.SetInstanceTransform(inst.PlacementIndex, inst.Transform, inst.Visible);
+			world.SetTimeSeconds(sandbox.GetElapsedSeconds());
+		};
+
+		// 1. TracksAndPhysics: live snow sled comparison + carving + user boulder launch
+		SnowSandbox sandbox(SnowTestScenario::TracksAndPhysics);
+		world.LoadAsset(sandbox.GetRenderAsset(), sandbox.GetRenderSettings(), &sandbox.GetSnowField());
+		syncWorld(sandbox);
+		const Capture initialTracks = RenderCapture(device, world, width, height);
+		check(initialTracks.Peak > 0.25f && std::isfinite(initialTracks.Peak),
+			  "TracksAndPhysics initial frame is lit with valid HDR peak");
+
+		for (int step = 0; step < 90; ++step)
+			sandbox.Step(1.0f / 60.0f);
+
+		const EntityID powderId = sandbox.GetPrimaryPowderSled();
+		const EntityID iceId = sandbox.GetPrimaryIceSled();
+		const bool sledsExist = sandbox.GetScene().Exists(powderId) && sandbox.GetScene().Exists(iceId);
+		check(sledsExist, "TracksAndPhysics twin sled entities remain valid after simulation");
+		if (sledsExist)
+		{
+			const float powderX = sandbox.GetScene().GetEntity(powderId).Transform.Translation.x;
+			const float iceX = sandbox.GetScene().GetEntity(iceId).Transform.Translation.x;
+			check(iceX > powderX + 0.15f, "Ice-lane sled travels farther than deep-powder sled via snow coupling");
+		}
+
+		check(sandbox.StampStroke({-9.0f, 10.0f}, {9.0f, 10.0f}, 1.75f, 0.35f),
+			  "TracksAndPhysics continuous stroke stamps snow trench");
+		const EntityID launchedBoulder = sandbox.LaunchSled({-8.0f, 6.0f}, {9.5f, 0.5f}, true);
+		check(launchedBoulder != 0 && sandbox.GetScene().Exists(launchedBoulder),
+			  "LaunchSled spawns active snow boulder in sandbox");
+		for (int step = 0; step < 30; ++step)
+			sandbox.Step(1.0f / 60.0f);
+
+		syncWorld(sandbox);
+		const Capture movedTracks = RenderCapture(device, world, width, height);
+		WriteCapture(outputDirectory / "SnowSandboxTracks.ppm", movedTracks, width, height);
+		const size_t trackPixelDelta = changedPixelCount(initialTracks, movedTracks);
+		check(trackPixelDelta > 500, "TracksAndPhysics sled motion and carving visually change rendered frame");
+
+		// Negative checks on SnowSandbox and WorldRenderer instance APIs
+		bool rejectedNegativeStep = false;
+		try
+		{
+			sandbox.Step(-0.1f);
+		}
+		catch (const std::invalid_argument&)
+		{
+			rejectedNegativeStep = true;
+		}
+		check(rejectedNegativeStep, "SnowSandbox::Step rejects negative deltaSeconds");
+
+		bool rejectedNanLaunch = false;
+		try
+		{
+			sandbox.LaunchSled({std::numeric_limits<float>::quiet_NaN(), 0.0f}, {1.0f, 0.0f});
+		}
+		catch (const std::invalid_argument&)
+		{
+			rejectedNanLaunch = true;
+		}
+		check(rejectedNanLaunch, "SnowSandbox::LaunchSled rejects non-finite coordinates");
+
+		bool rejectedBadInstanceIndex = false;
+		try
+		{
+			world.SetInstanceTransform(999999, glm::mat4(1.0f), true);
+		}
+		catch (const std::out_of_range&)
+		{
+			rejectedBadInstanceIndex = true;
+		}
+		check(rejectedBadInstanceIndex, "WorldRenderer::SetInstanceTransform rejects out-of-range index");
+
+		bool rejectedSingularTransform = false;
+		try
+		{
+			world.SetInstanceTransform(0, glm::mat4(0.0f), true);
+		}
+		catch (const std::invalid_argument&)
+		{
+			rejectedSingularTransform = true;
+		}
+		check(rejectedSingularTransform, "WorldRenderer::SetInstanceTransform rejects singular transform");
+
+		bool rejectedEmptyAsset = false;
+		try
+		{
+			world.LoadAsset(ModelAsset{}, sandbox.GetRenderSettings(), nullptr);
+		}
+		catch (const std::invalid_argument&)
+		{
+			rejectedEmptyAsset = true;
+		}
+		check(rejectedEmptyAsset, "WorldRenderer::LoadAsset rejects empty procedural asset");
+
+		// 2. ThermalMeltAndIce: heat melting followed by sub-zero cold snap refreezing
+		sandbox.ResetScenario(SnowTestScenario::ThermalMeltAndIce);
+		world.LoadAsset(sandbox.GetRenderAsset(), sandbox.GetRenderSettings(), &sandbox.GetSnowField());
+		syncWorld(sandbox);
+		const Capture beforeMelt = RenderCapture(device, world, width, height);
+
+		const glm::vec2 meltTarget(2.5f, 10.5f);
+		const float depthBeforeMelt = sandbox.SampleAt(meltTarget).EffectiveDepth;
+		check(sandbox.MeltAt(meltTarget, 3.6f, 1.4f, 0.25f), "MeltAt reduces snow around thermal point");
+		check(sandbox.SampleAt(meltTarget).EffectiveDepth < depthBeforeMelt, "MeltAt lowers sampled snow depth");
+		syncWorld(sandbox);
+		const Capture afterMelt = RenderCapture(device, world, width, height);
+		check(changedPixelCount(beforeMelt, afterMelt) > 150,
+			  "ThermalMeltAndIce localized melt visibly alters snow cover");
+
+		sandbox.TriggerColdSnapFreeze(3.0f);
+		for (int step = 0; step < 120; ++step)
+			sandbox.Step(1.0f / 60.0f);
+		check(sandbox.GetAmbientCelsius() < -15.0f, "TriggerColdSnapFreeze drops ambient temperature below -15C");
+		check(sandbox.SampleAt(meltTarget).Ice > 0.20f, "Cold snap refreezes wet zone into slick surface ice");
+		syncWorld(sandbox);
+		const Capture frozenIce = RenderCapture(device, world, width, height);
+		WriteCapture(outputDirectory / "SnowSandboxMelt.ppm", frozenIce, width, height);
+		check(changedPixelCount(afterMelt, frozenIce) > 150,
+			  "Cold snap freeze produces distinct icy shading in rendered frame");
+
+		// 3. BlizzardDrift: falling particle advection and track healing
+		sandbox.ResetScenario(SnowTestScenario::BlizzardDrift);
+		world.LoadAsset(sandbox.GetRenderAsset(), sandbox.GetRenderSettings(), &sandbox.GetSnowField());
+		syncWorld(sandbox);
+		world.SetTimeSeconds(0.0f);
+		const Capture blizzardT0 = RenderCapture(device, world, width, height);
+		world.SetTimeSeconds(1.25f);
+		const Capture blizzardT1 = RenderCapture(device, world, width, height);
+		check(changedPixelCount(blizzardT0, blizzardT1) > 100,
+			  "BlizzardDrift advects GPU snowfall particles across time");
+
+		sandbox.StampAt({0.0f, 4.0f}, 2.0f, 0.42f);
+		const float carvedDepth = sandbox.SampleAt({0.0f, 4.0f}).EffectiveDepth;
+		for (int step = 0; step < 90; ++step)
+			sandbox.Step(1.0f / 60.0f);
+		check(sandbox.SampleAt({0.0f, 4.0f}).EffectiveDepth > carvedDepth + 0.01f,
+			  "BlizzardDrift snowfall heals carved tracks over time");
+		syncWorld(sandbox);
+		const Capture blizzardDrifted = RenderCapture(device, world, width, height);
+		WriteCapture(outputDirectory / "SnowSandboxBlizzard.ppm", blizzardDrifted, width, height);
+
+		// 4. SunnySparkle: bright winter lighting, HDR sparkle peaks, and raycast picking
+		sandbox.ResetScenario(SnowTestScenario::SunnySparkle);
+		world.LoadAsset(sandbox.GetRenderAsset(), sandbox.GetRenderSettings(), &sandbox.GetSnowField());
+		syncWorld(sandbox);
+		world.SetTimeSeconds(0.25f);
+		const Capture sparkle = RenderCapture(device, world, width, height);
+		WriteCapture(outputDirectory / "SnowSandboxSparkle.ppm", sparkle, width, height);
+		check(sparkle.Peak > 2.5f && std::isfinite(sparkle.Peak),
+			  "SunnySparkle yields high dynamic range sunlight/sparkle peak > 2.5");
+		check(averageLuma(sparkle) > averageLuma(blizzardT0),
+			  "SunnySparkle renders noticeably brighter winter scene than BlizzardDrift");
+		check(sandbox.RaycastGround({0.0f, 120.0f, 4.0f}, {0.0f, -240.0f, 0.0f}).has_value(),
+			  "RaycastGround hits procedural alpine heightfield");
+		check(!sandbox.RaycastGround({500.0f, 120.0f, 500.0f}, {0.0f, -240.0f, 0.0f}).has_value(),
+			  "RaycastGround misses outside terrain bounds");
+
+		report["TracksMovedPixels"] = trackPixelDelta;
+		report["BlizzardLuma"] = averageLuma(blizzardT0);
+		report["SparkleLuma"] = averageLuma(sparkle);
+		report["SparklePeakHDR"] = sparkle.Peak;
+
+		std::ofstream jsonOut(outputDirectory / "SnowSandbox.json");
+		jsonOut << report.dump(2) << '\n';
+		if (!jsonOut)
+			throw std::runtime_error("Cannot write SnowSandbox verification report");
+
+		if (failed)
+			throw std::runtime_error("Snow sandbox verification failed " + std::to_string(failed) + " checks");
+		std::cout << "BELLWETHER_SNOW_SANDBOX " << report["Checks"].size() << " passed 0 failed\n";
 		return report;
 	}
 } // namespace Bellwether

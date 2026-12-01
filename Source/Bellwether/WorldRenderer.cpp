@@ -39,7 +39,7 @@ namespace Bellwether
 	{
 		if (!device)
 			throw std::invalid_argument("World renderer requires a graphics device");
-		static_assert(sizeof(FrameData) == 256);
+		static_assert(sizeof(FrameData) == 288);
 		auto directory = GetExecutableDirectory() / "Shaders";
 		auto shader = [&](const char* filename, nvrhi::ShaderType type)
 		{
@@ -56,6 +56,8 @@ namespace Bellwether
 		m_ShadowFragmentShader = shader("Shadow.frag.spv", nvrhi::ShaderType::Pixel);
 		m_FullscreenShader = shader("Fullscreen.vert.spv", nvrhi::ShaderType::Vertex);
 		m_TonemapShader = shader("Tonemap.frag.spv", nvrhi::ShaderType::Pixel);
+		m_SnowParticleVertexShader = shader("SnowParticle.vert.spv", nvrhi::ShaderType::Vertex);
+		m_SnowParticleFragmentShader = shader("SnowParticle.frag.spv", nvrhi::ShaderType::Pixel);
 		nvrhi::VertexAttributeDesc attributes[] = {nvrhi::VertexAttributeDesc()
 													   .setName("POSITION")
 													   .setFormat(nvrhi::Format::RGB32_FLOAT)
@@ -93,21 +95,29 @@ namespace Bellwether
 												   .setRegisterSpaceAndDescriptorSet(0)
 												   .setVisibility(nvrhi::ShaderType::All)
 												   .addItem(nvrhi::BindingLayoutItem::VolatileConstantBuffer(0))
-												   .addItem(nvrhi::BindingLayoutItem::PushConstants(1, 96))
+												   .addItem(nvrhi::BindingLayoutItem::PushConstants(1, 112))
 												   .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
 												   .addItem(nvrhi::BindingLayoutItem::Texture_SRV(1))
-												   .addItem(nvrhi::BindingLayoutItem::Sampler(0)));
+												   .addItem(nvrhi::BindingLayoutItem::Texture_SRV(2))
+												   .addItem(nvrhi::BindingLayoutItem::Sampler(0))
+												   .addItem(nvrhi::BindingLayoutItem::Sampler(1)));
 		m_ShadowLayout = device->createBindingLayout(nvrhi::BindingLayoutDesc()
 														 .setRegisterSpaceAndDescriptorSet(0)
 														 .setVisibility(nvrhi::ShaderType::Vertex)
 														 .addItem(nvrhi::BindingLayoutItem::VolatileConstantBuffer(0))
-														 .addItem(nvrhi::BindingLayoutItem::PushConstants(1, 96)));
+														 .addItem(nvrhi::BindingLayoutItem::PushConstants(1, 112)));
 		m_PostLayout = device->createBindingLayout(nvrhi::BindingLayoutDesc()
 													   .setRegisterSpaceAndDescriptorSet(0)
 													   .setVisibility(nvrhi::ShaderType::All)
 													   .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
 													   .addItem(nvrhi::BindingLayoutItem::Sampler(0))
 													   .addItem(nvrhi::BindingLayoutItem::PushConstants(0, 16)));
+		m_SnowParticleLayout =
+			device->createBindingLayout(nvrhi::BindingLayoutDesc()
+											.setRegisterSpaceAndDescriptorSet(0)
+											.setVisibility(nvrhi::ShaderType::All)
+											.addItem(nvrhi::BindingLayoutItem::VolatileConstantBuffer(0))
+											.addItem(nvrhi::BindingLayoutItem::PushConstants(1, 32)));
 		m_Camera = device->createBuffer(nvrhi::BufferDesc()
 											.setByteSize(sizeof(FrameData))
 											.setIsConstantBuffer(true)
@@ -120,8 +130,8 @@ namespace Bellwether
 													.setBorderColor(nvrhi::Color(1)));
 		m_LinearSampler = device->createSampler(
 			nvrhi::SamplerDesc().setAllFilters(true).setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
-		if (!m_InputLayout || !m_Layout || !m_MaterialLayout || !m_ShadowLayout || !m_PostLayout || !m_Camera ||
-			!m_ShadowSampler || !m_LinearSampler)
+		if (!m_InputLayout || !m_Layout || !m_MaterialLayout || !m_ShadowLayout || !m_PostLayout ||
+			!m_SnowParticleLayout || !m_Camera || !m_ShadowSampler || !m_LinearSampler)
 			throw std::runtime_error("Cannot create renderer layouts, frame data or samplers");
 		for (size_t index = 0; index < 2; index++)
 		{
@@ -140,17 +150,35 @@ namespace Bellwether
 			if (!m_ShadowFramebuffers[index])
 				throw std::runtime_error("Cannot create sun shadow framebuffer");
 		}
-		m_Bindings = device->createBindingSet(nvrhi::BindingSetDesc()
-												  .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_Camera))
-												  .addItem(nvrhi::BindingSetItem::PushConstants(1, 96))
-												  .addItem(nvrhi::BindingSetItem::Texture_SRV(0, m_ShadowMaps[0]))
-												  .addItem(nvrhi::BindingSetItem::Texture_SRV(1, m_ShadowMaps[1]))
-												  .addItem(nvrhi::BindingSetItem::Sampler(0, m_ShadowSampler)),
-											  m_Layout);
+		m_SnowMap = device->createTexture(nvrhi::TextureDesc()
+											  .setWidth(1)
+											  .setHeight(1)
+											  .setFormat(nvrhi::Format::RGBA8_UNORM)
+											  .setInitialState(nvrhi::ResourceStates::ShaderResource)
+											  .setKeepInitialState(true)
+											  .setDebugName("Default Snow Map"));
+		if (!m_SnowMap)
+			throw std::runtime_error("Cannot allocate default snow map");
+		{
+			auto initCommands =
+				device->createCommandList(nvrhi::CommandListParameters().setEnableImmediateExecution(false));
+			const uint8_t zeroPixel[4] = {0, 0, 0, 0};
+			initCommands->open();
+			initCommands->writeTexture(m_SnowMap, 0, 0, zeroPixel, 4);
+			initCommands->close();
+			device->executeCommandList(initCommands);
+			device->waitForIdle();
+		}
+		RebuildFrameBindings();
 		m_ShadowBindings = device->createBindingSet(nvrhi::BindingSetDesc()
 														.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_Camera))
-														.addItem(nvrhi::BindingSetItem::PushConstants(1, 96)),
+														.addItem(nvrhi::BindingSetItem::PushConstants(1, 112)),
 													m_ShadowLayout);
+		m_SnowParticleBindings =
+			device->createBindingSet(nvrhi::BindingSetDesc()
+										 .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_Camera))
+										 .addItem(nvrhi::BindingSetItem::PushConstants(1, 32)),
+									 m_SnowParticleLayout);
 		auto shadowPipeline = nvrhi::GraphicsPipelineDesc()
 								  .setVertexShader(m_ShadowShader)
 								  .setPixelShader(m_ShadowFragmentShader)
@@ -165,9 +193,76 @@ namespace Bellwether
 			nvrhi::ComparisonFunc::Less);
 		m_ShadowPipeline =
 			device->createGraphicsPipeline(shadowPipeline, m_ShadowFramebuffers[0]->getFramebufferInfo());
-		if (!m_VertexShader || !m_FragmentShader || !m_Layout || !m_Camera || !m_Bindings || !m_InputLayout ||
-			!m_ShadowBindings || !m_ShadowPipeline || !m_LinearSampler || !m_ShadowSampler)
+		if (!m_VertexShader || !m_FragmentShader || !m_SnowParticleVertexShader || !m_SnowParticleFragmentShader ||
+			!m_Layout || !m_Camera || !m_Bindings || !m_InputLayout || !m_ShadowBindings || !m_SnowParticleBindings ||
+			!m_ShadowPipeline || !m_LinearSampler || !m_ShadowSampler)
 			throw std::runtime_error("World renderer resource initialization failed");
+	}
+
+	void WorldRenderer::RebuildFrameBindings()
+	{
+		m_Bindings = m_Device->createBindingSet(nvrhi::BindingSetDesc()
+													.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_Camera))
+													.addItem(nvrhi::BindingSetItem::PushConstants(1, 112))
+													.addItem(nvrhi::BindingSetItem::Texture_SRV(0, m_ShadowMaps[0]))
+													.addItem(nvrhi::BindingSetItem::Texture_SRV(1, m_ShadowMaps[1]))
+													.addItem(nvrhi::BindingSetItem::Texture_SRV(2, m_SnowMap))
+													.addItem(nvrhi::BindingSetItem::Sampler(0, m_ShadowSampler))
+													.addItem(nvrhi::BindingSetItem::Sampler(1, m_LinearSampler)),
+												m_Layout);
+		if (!m_Bindings)
+			throw std::runtime_error("Cannot build world frame binding set");
+	}
+
+	void WorldRenderer::UpdateSnowField(const SnowField& snow)
+	{
+		const uint32_t res = snow.GetResolution();
+		std::vector<uint8_t> pixels;
+		snow.PackRGBA8(pixels);
+		const bool needsRecreate =
+			!m_SnowMap || m_SnowMap->getDesc().width != res || m_SnowMap->getDesc().height != res;
+		nvrhi::TextureHandle targetTexture = m_SnowMap;
+		if (needsRecreate)
+		{
+			targetTexture = m_Device->createTexture(nvrhi::TextureDesc()
+														.setWidth(res)
+														.setHeight(res)
+														.setFormat(nvrhi::Format::RGBA8_UNORM)
+														.setInitialState(nvrhi::ResourceStates::ShaderResource)
+														.setKeepInitialState(true)
+														.setDebugName("Snow Map"));
+			if (!targetTexture)
+				throw std::runtime_error("Cannot allocate GPU snow field map");
+		}
+		auto commands = m_Device->createCommandList(nvrhi::CommandListParameters().setEnableImmediateExecution(false));
+		commands->open();
+		commands->writeTexture(targetTexture, 0, 0, pixels.data(), res * 4);
+		commands->close();
+		m_Device->executeCommandList(commands);
+		if (!m_Device->waitForIdle())
+			throw std::runtime_error("Graphics device lost while updating GPU snow field");
+		if (needsRecreate)
+		{
+			m_SnowMap = targetTexture;
+			RebuildFrameBindings();
+		}
+		m_HasSnowMap = true;
+		m_SnowField = snow;
+		m_SnowWorldExtent = snow.GetConfig().WorldExtent;
+		m_SnowMaxDepth = snow.GetConfig().MaxDepth;
+	}
+
+	void WorldRenderer::ClearSnowField()
+	{
+		m_HasSnowMap = false;
+		m_SnowWorldExtent = 0.0f;
+	}
+
+	void WorldRenderer::SetTimeSeconds(float timeSeconds)
+	{
+		if (!std::isfinite(timeSeconds))
+			throw std::invalid_argument("Renderer time must be finite");
+		m_TimeSeconds = timeSeconds;
 	}
 
 	WorldRenderer::Mesh WorldRenderer::UploadMesh(nvrhi::ICommandList* commands, const std::vector<float>& vertices,
@@ -270,10 +365,20 @@ namespace Bellwether
 			if (!entry.at("visible").get<bool>())
 				continue;
 			Instance instance;
-			if (!entry.at("mesh").is_number_unsigned() && !entry.at("mesh").is_number_integer())
+			const auto& meshValue = entry.at("mesh");
+			if (!meshValue.is_number_integer() || meshValue.is_number_float())
 				throw std::runtime_error("Mesh instance index must be integral");
-			instance.MeshIndex = entry.at("mesh");
-			if (instance.MeshIndex >= sourceMeshes.size() || entry.at("matrix").size() != 16)
+			if (meshValue.is_number_unsigned())
+				instance.MeshIndex = meshValue.get<size_t>();
+			else
+			{
+				auto meshIndex = meshValue.get<int64_t>();
+				if (meshIndex < 0)
+					throw std::runtime_error("Mesh instance index cannot be negative");
+				instance.MeshIndex = static_cast<size_t>(meshIndex);
+			}
+			if (instance.MeshIndex >= sourceMeshes.size() || !entry.at("matrix").is_array() ||
+				entry.at("matrix").size() != 16)
 				throw std::runtime_error("Invalid mesh instance");
 			for (int column = 0; column < 4; column++)
 				for (int row = 0; row < 4; row++)
@@ -288,9 +393,11 @@ namespace Bellwether
 			if (instance.Transform[0][3] != 0 || instance.Transform[1][3] != 0 || instance.Transform[2][3] != 0 ||
 				instance.Transform[3][3] != 1)
 				throw std::runtime_error("Mesh transforms must be affine");
+			const auto& color = entry.at("color");
+			if (!color.is_array() || (color.size() != 3 && color.size() != 4))
+				throw std::runtime_error("Mesh color must have 3 or 4 components");
 			instance.AlbedoRoughness =
-				glm::vec4(ReadVector(Json::array({entry.at("color")[0], entry.at("color")[1], entry.at("color")[2]})),
-						  entry.at("roughness").get<float>());
+				glm::vec4(ReadVector(Json::array({color[0], color[1], color[2]})), entry.at("roughness").get<float>());
 			instance.EmissionMetallic = glm::vec4(ReadVector(entry.at("emission")), entry.at("metallic").get<float>());
 			if (glm::any(glm::lessThan(glm::vec3(instance.AlbedoRoughness), glm::vec3(0))) ||
 				glm::any(glm::greaterThan(glm::vec3(instance.AlbedoRoughness), glm::vec3(1))) ||
@@ -318,18 +425,36 @@ namespace Bellwether
 		std::vector<float> vertices;
 		std::vector<uint32_t> indices;
 		vertices.reserve(gridSize * gridSize * 8);
-		auto sample = [&](int x, int z)
-		{ return heights[size_t(std::clamp(z, 0, size - 1)) * size + std::clamp(x, 0, size - 1)]; };
+		auto sampleHeight = [&](float u, float v)
+		{
+			float fx = std::clamp(u, 0.f, 1.f) * float(size - 1);
+			float fz = std::clamp(v, 0.f, 1.f) * float(size - 1);
+			int x0 = std::min(int(std::floor(fx)), size - 1);
+			int z0 = std::min(int(std::floor(fz)), size - 1);
+			int x1 = std::min(x0 + 1, size - 1);
+			int z1 = std::min(z0 + 1, size - 1);
+			float tx = fx - float(x0);
+			float tz = fz - float(z0);
+			float h00 = heights[size_t(z0) * size + x0];
+			float h10 = heights[size_t(z0) * size + x1];
+			float h01 = heights[size_t(z1) * size + x0];
+			float h11 = heights[size_t(z1) * size + x1];
+			return glm::mix(glm::mix(h00, h10, tx), glm::mix(h01, h11, tx), tz);
+		};
+		float uvStep = 1.f / float(size - 1);
+		float normalScale = 2.f * extent / float(size - 1);
 		for (int z = 0; z < gridSize; z++)
 		{
+			float v = z / float(gridSize - 1);
 			for (int x = 0; x < gridSize; x++)
 			{
-				int hx = x * (size - 1) / (gridSize - 1), hz = z * (size - 1) / (gridSize - 1);
-				auto normal = glm::normalize(glm::vec3(sample(hx - 1, hz) - sample(hx + 1, hz), 2 * extent / size,
-													   sample(hx, hz - 1) - sample(hx, hz + 1)));
-				vertices.insert(vertices.end(), {x * extent / (gridSize - 1) - extent / 2, sample(hx, hz),
-												 z * extent / (gridSize - 1) - extent / 2, normal.x, normal.y, normal.z,
-												 x / float(gridSize - 1), z / float(gridSize - 1)});
+				float u = x / float(gridSize - 1);
+				float h = sampleHeight(u, v);
+				auto normal =
+					glm::normalize(glm::vec3(sampleHeight(u - uvStep, v) - sampleHeight(u + uvStep, v), normalScale,
+											 sampleHeight(u, v - uvStep) - sampleHeight(u, v + uvStep)));
+				vertices.insert(vertices.end(), {u * extent - extent / 2, h, v * extent - extent / 2, normal.x,
+												 normal.y, normal.z, u, v});
 			}
 		}
 		for (uint32_t z = 0; z < gridSize - 1; z++)
@@ -342,8 +467,40 @@ namespace Bellwether
 		Instance terrain;
 		terrain.MeshIndex = sourceMeshes.size();
 		terrain.AlbedoRoughness = {.85f, .91f, .98f, .85f};
+		terrain.SurfaceFlags = {1.0f, 0.0f, 0.0f, 0.0f};
 		sourceMeshes.push_back({std::move(vertices), std::move(indices)});
 		instances.push_back(terrain);
+
+		bool loadedSnowBridge = false;
+		SnowField bridgeSnow;
+		const auto depthPath = directory / "depth.u8";
+		if (std::filesystem::exists(depthPath))
+		{
+			uint32_t snowSize = manifest.value("snow_size", uint32_t(0));
+			if (snowSize < 4 || snowSize > 2048)
+				throw std::runtime_error("Invalid snow_size in world bridge manifest");
+			auto depthChars = ReadBinary(depthPath);
+			if (depthChars.size() != static_cast<size_t>(snowSize) * snowSize)
+				throw std::runtime_error("Snow depth.u8 byte count does not match snow_size");
+			std::vector<uint8_t> depthBytes(depthChars.begin(), depthChars.end());
+			std::vector<uint8_t> iceBytes;
+			const auto icePath = directory / "ice.u8";
+			if (std::filesystem::exists(icePath))
+			{
+				auto iceChars = ReadBinary(icePath);
+				if (iceChars.size() != depthBytes.size())
+					throw std::runtime_error("Snow ice.u8 byte count does not match depth.u8");
+				iceBytes.assign(iceChars.begin(), iceChars.end());
+			}
+			SnowFieldConfig snowConfig;
+			snowConfig.Resolution = std::clamp(snowSize, 4u, 1024u);
+			snowConfig.WorldExtent = extent;
+			snowConfig.MaxDepth = 1.5f;
+			snowConfig.BaseDepth = 0.45f;
+			bridgeSnow.Reset(snowConfig);
+			bridgeSnow.LoadExportedBytes(depthBytes, iceBytes, snowSize);
+			loadedSnowBridge = true;
+		}
 		// Malformed files cannot leave an immediate GPU command list open. Only
 		// validated CPU data reaches this upload transaction.
 		std::vector<Mesh> meshes;
@@ -365,6 +522,10 @@ namespace Bellwether
 		m_Materials = std::move(materials.Materials);
 		m_MaterialSamplerCount = materials.SamplerCount;
 		m_Settings = candidateSettings;
+		if (loadedSnowBridge)
+			UpdateSnowField(bridgeSnow);
+		else
+			ClearSnowField();
 	}
 
 	void WorldRenderer::DrawGeometry(nvrhi::ICommandList* commands, nvrhi::IFramebuffer* framebuffer,
@@ -380,6 +541,8 @@ namespace Bellwether
 				nvrhi::ViewportState().addViewportAndScissorRect(nvrhi::Viewport(float(width), float(height))));
 		for (const auto& instance : m_Instances)
 		{
+			if (!instance.Visible)
+				continue;
 			const auto& mesh = m_Meshes[instance.MeshIndex];
 			auto center = glm::vec3(instance.Transform * glm::vec4(mesh.BoundsCenter, 1));
 			float scaleBound = std::sqrt(glm::dot(glm::vec3(instance.Transform[0]), glm::vec3(instance.Transform[0])) +
@@ -400,9 +563,11 @@ namespace Bellwether
 				glm::mat4 Transform;
 				glm::vec4 AlbedoRoughness;
 				glm::vec4 EmissionMetallic;
+				glm::vec4 SurfaceFlags;
 			};
-			ObjectData object{instance.Transform, instance.AlbedoRoughness, instance.EmissionMetallic};
-			static_assert(sizeof(ObjectData) == 96);
+			ObjectData object{instance.Transform, instance.AlbedoRoughness, instance.EmissionMetallic,
+							  instance.SurfaceFlags};
+			static_assert(sizeof(ObjectData) == 112);
 			commands->setPushConstants(&object, sizeof(object));
 			commands->drawIndexed(nvrhi::DrawArguments().setVertexCount(mesh.IndexCount));
 		}
@@ -455,11 +620,32 @@ namespace Bellwether
 			if (!lightingPipeline)
 				throw std::runtime_error("Cannot create HDR lighting pipeline");
 		}
+		auto snowParticlePipeline = m_SnowParticlePipeline;
+		if (!snowParticlePipeline)
+		{
+			auto descriptor = nvrhi::GraphicsPipelineDesc()
+								  .setVertexShader(m_SnowParticleVertexShader)
+								  .setPixelShader(m_SnowParticleFragmentShader)
+								  .addBindingLayout(m_SnowParticleLayout);
+			descriptor.renderState.rasterState.setCullMode(nvrhi::RasterCullMode::None);
+			descriptor.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(false).setDepthFunc(
+				nvrhi::ComparisonFunc::Less);
+			descriptor.renderState.blendState.targets[0]
+				.setBlendEnable(true)
+				.setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
+				.setDestBlend(nvrhi::BlendFactor::InvSrcAlpha)
+				.setSrcBlendAlpha(nvrhi::BlendFactor::One)
+				.setDestBlendAlpha(nvrhi::BlendFactor::InvSrcAlpha);
+			snowParticlePipeline = m_Device->createGraphicsPipeline(descriptor, framebuffer->getFramebufferInfo());
+			if (!snowParticlePipeline)
+				throw std::runtime_error("Cannot create snow particle pipeline");
+		}
 		m_HDR = color;
 		m_HDRDepth = depth;
 		m_HDRFramebuffer = framebuffer;
 		m_PostBindings = bindings;
 		m_LightingPipeline = lightingPipeline;
+		m_SnowParticlePipeline = snowParticlePipeline;
 		m_Width = width;
 		m_Height = height;
 	}
@@ -495,7 +681,11 @@ namespace Bellwether
 		frame.CameraPosition = glm::vec4(m_Settings.GetCameraPosition(), 1);
 		frame.SunDirection = glm::vec4(glm::normalize(m_Settings.SunDirection), 0);
 		frame.SunRadianceFog = glm::vec4(m_Settings.SunRadiance, m_Settings.FogDensity);
-		frame.RenderParameters = glm::vec4(m_Settings.Shadows ? 1.f : 0.f, 0, 0, 0);
+		frame.RenderParameters =
+			glm::vec4(m_Settings.Shadows ? 1.f : 0.f, m_TimeSeconds, m_SnowWorldExtent, m_SnowMaxDepth);
+		frame.SnowParameters = glm::vec4(m_Settings.SnowCoverage, m_Settings.SnowSparkle, m_Settings.SnowSubsurface,
+										 m_Settings.SnowfallIntensity);
+		frame.WindParameters = glm::vec4(m_Settings.WindVelocity, m_HasSnowMap ? 1.0f : 0.0f);
 		for (size_t cascade = 0; cascade < 2; cascade++)
 		{
 			// Always initialize the sampled maps, including when the lighting toggle is off.
@@ -514,6 +704,28 @@ namespace Bellwether
 		commands->clearDepthStencilTexture(m_HDRDepth, nvrhi::AllSubresources, true, 1, false, 0);
 		DrawGeometry(commands, m_HDRFramebuffer, m_LightingPipeline, m_Bindings, width, height,
 					 std::max(80.f, m_Settings.CameraSize * 2));
+		if (m_Settings.SnowfallIntensity > 0.001f && m_SnowParticlePipeline)
+		{
+			const uint32_t particleCount = std::clamp(
+				static_cast<uint32_t>(std::round(std::clamp(m_Settings.SnowfallIntensity, 0.0f, 2.0f) * 2048.0f)), 128u,
+				4096u);
+			nvrhi::GraphicsState particleState;
+			particleState.setPipeline(m_SnowParticlePipeline)
+				.setFramebuffer(m_HDRFramebuffer)
+				.addBindingSet(m_SnowParticleBindings)
+				.setViewport(
+					nvrhi::ViewportState().addViewportAndScissorRect(nvrhi::Viewport(float(width), float(height))));
+			commands->setGraphicsState(particleState);
+			const float boxXZ = std::clamp(m_Settings.CameraSize * 1.9f, 24.0f, 320.0f);
+			struct ParticlePush
+			{
+				glm::vec4 VolumeCenter;
+				glm::vec4 Params;
+			} push{glm::vec4(m_Settings.CameraTarget, boxXZ),
+				   glm::vec4(float(width) / float(height), m_Settings.CameraSize, 18.0f, float(particleCount))};
+			commands->setPushConstants(&push, sizeof(push));
+			commands->draw(nvrhi::DrawArguments().setVertexCount(6).setInstanceCount(particleCount));
+		}
 		nvrhi::GraphicsState state;
 		state.setPipeline(m_Pipelines.at(format))
 			.setFramebuffer(framebuffer)

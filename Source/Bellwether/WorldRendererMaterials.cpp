@@ -30,43 +30,50 @@ namespace Bellwether
 											.setDebugName("Model texture"));
 			if (!texture)
 				throw std::runtime_error("Cannot allocate model texture");
-			auto pixels = image.Pixels;
-			uint32_t width = image.Width, height = image.Height;
-			for (uint32_t mip = 0; mip < mipLevels; mip++)
+			if (mipLevels == 1)
 			{
-				commands->writeTexture(texture, 0, mip, pixels.data(), width * 4);
-				if (mip + 1 == mipLevels)
-					break;
-				uint32_t nextWidth = std::max(1u, width / 2), nextHeight = std::max(1u, height / 2);
-				std::vector<uint8_t> next(size_t(nextWidth) * nextHeight * 4);
-				for (uint32_t y = 0; y < nextHeight; y++)
-					for (uint32_t x = 0; x < nextWidth; x++)
-						for (uint32_t channel = 0; channel < 4; channel++)
-						{
-							float sum = 0;
-							uint32_t count = 0;
-							for (uint32_t sourceY = y * height / nextHeight; sourceY < (y + 1) * height / nextHeight;
-								 sourceY++)
-								for (uint32_t sourceX = x * width / nextWidth; sourceX < (x + 1) * width / nextWidth;
-									 sourceX++)
-								{
-									float value = pixels[(size_t(sourceY) * width + sourceX) * 4 + channel] / 255.f;
-									if (srgb && channel < 3)
-										value = value <= .04045f ? value / 12.92f
-																 : std::pow((value + .055f) / 1.055f, 2.4f);
-									sum += value;
-									count++;
-								}
-							float value = sum / count;
-							if (srgb && channel < 3)
-								value =
-									value <= .0031308f ? value * 12.92f : 1.055f * std::pow(value, 1 / 2.4f) - .055f;
-							next[(size_t(y) * nextWidth + x) * 4 + channel] =
-								uint8_t(std::clamp(std::lround(value * 255), 0l, 255l));
-						}
-				pixels = std::move(next);
-				width = nextWidth;
-				height = nextHeight;
+				commands->writeTexture(texture, 0, 0, image.Pixels.data(), image.Width * 4);
+			}
+			else
+			{
+				auto pixels = image.Pixels;
+				uint32_t width = image.Width, height = image.Height;
+				for (uint32_t mip = 0; mip < mipLevels; mip++)
+				{
+					commands->writeTexture(texture, 0, mip, pixels.data(), width * 4);
+					if (mip + 1 == mipLevels)
+						break;
+					uint32_t nextWidth = std::max(1u, width / 2), nextHeight = std::max(1u, height / 2);
+					std::vector<uint8_t> next(size_t(nextWidth) * nextHeight * 4);
+					for (uint32_t y = 0; y < nextHeight; y++)
+						for (uint32_t x = 0; x < nextWidth; x++)
+							for (uint32_t channel = 0; channel < 4; channel++)
+							{
+								float sum = 0;
+								uint32_t count = 0;
+								for (uint32_t sourceY = y * height / nextHeight;
+									 sourceY < (y + 1) * height / nextHeight; sourceY++)
+									for (uint32_t sourceX = x * width / nextWidth;
+										 sourceX < (x + 1) * width / nextWidth; sourceX++)
+									{
+										float value = pixels[(size_t(sourceY) * width + sourceX) * 4 + channel] / 255.f;
+										if (srgb && channel < 3)
+											value = value <= .04045f ? value / 12.92f
+																	 : std::pow((value + .055f) / 1.055f, 2.4f);
+										sum += value;
+										count++;
+									}
+								float value = sum / count;
+								if (srgb && channel < 3)
+									value = value <= .0031308f ? value * 12.92f
+															   : 1.055f * std::pow(value, 1 / 2.4f) - .055f;
+								next[(size_t(y) * nextWidth + x) * 4 + channel] =
+									uint8_t(std::clamp(std::lround(value * 255), 0l, 255l));
+							}
+					pixels = std::move(next);
+					width = nextWidth;
+					height = nextHeight;
+				}
 			}
 			textures.emplace(key, texture);
 			return texture;
@@ -139,12 +146,33 @@ namespace Bellwether
 	{
 		auto asset = ImportGltf(path);
 		UploadModel(asset);
+		ClearSnowField();
 	}
 
 	void WorldRenderer::LoadScene(const Scene& scene, const std::filesystem::path& assetRoot)
 	{
 		scene.GetRenderSettings().Validate();
+		const auto& snowSettings = scene.GetSnowSettings();
+		snowSettings.Validate();
 		auto root = std::filesystem::weakly_canonical(assetRoot);
+		SnowField validatedSnow;
+		if (snowSettings.Enabled)
+		{
+			validatedSnow.Reset(snowSettings.ToFieldConfig());
+			if (!snowSettings.TracksAsset.empty())
+			{
+				ValidateSnowTracksAssetPath(snowSettings.TracksAsset);
+				auto relative = std::filesystem::path(
+					std::u8string(reinterpret_cast<const char8_t*>(snowSettings.TracksAsset.data()),
+								  snowSettings.TracksAsset.size()));
+				auto tracksPath = std::filesystem::weakly_canonical(root / relative);
+				auto prefix = std::mismatch(root.begin(), root.end(), tracksPath.begin(), tracksPath.end());
+				if (prefix.first != root.end())
+					throw std::invalid_argument("Scene snow tracks link escapes its asset root");
+				validatedSnow.LoadTracks(tracksPath);
+			}
+		}
+
 		ModelAsset merged;
 		struct CachedModel
 		{
@@ -224,8 +252,65 @@ namespace Bellwether
 				merged.Placements.push_back(std::move(placement));
 			}
 		}
+		if (snowSettings.Enabled && snowSettings.RenderGround)
+		{
+			if (merged.Materials.size() + 1 > 16384 || merged.Primitives.size() + 1 > 50000 ||
+				merged.Placements.size() + 1 > 100000)
+				throw std::invalid_argument("Scene snow ground exceeds render resource budget");
+			constexpr uint32_t groundGrid = 129;
+			ModelPrimitive groundPrimitive;
+			groundPrimitive.Material = merged.Materials.size();
+			groundPrimitive.Vertices.reserve(static_cast<size_t>(groundGrid) * groundGrid);
+			groundPrimitive.Indices.reserve(static_cast<size_t>(groundGrid - 1) * (groundGrid - 1) * 6);
+			const float extent = snowSettings.WorldExtent;
+			const float halfExtent = extent * 0.5f;
+			for (uint32_t z = 0; z < groundGrid; z++)
+			{
+				float v = static_cast<float>(z) / static_cast<float>(groundGrid - 1);
+				float wz = v * extent - halfExtent;
+				for (uint32_t x = 0; x < groundGrid; x++)
+				{
+					float u = static_cast<float>(x) / static_cast<float>(groundGrid - 1);
+					float wx = u * extent - halfExtent;
+					ModelVertex vertex;
+					vertex.Position = {wx, 0.0f, wz};
+					vertex.Normal = {0.0f, 1.0f, 0.0f};
+					vertex.TexCoord = {u, v};
+					vertex.Tangent = {1.0f, 0.0f, 0.0f, 1.0f};
+					vertex.Color = {1.0f, 1.0f, 1.0f, 1.0f};
+					groundPrimitive.Vertices.push_back(vertex);
+				}
+			}
+			for (uint32_t z = 0; z < groundGrid - 1; z++)
+			{
+				for (uint32_t x = 0; x < groundGrid - 1; x++)
+				{
+					uint32_t idx = z * groundGrid + x;
+					groundPrimitive.Indices.insert(
+						groundPrimitive.Indices.end(),
+						{idx, idx + groundGrid, idx + 1, idx + 1, idx + groundGrid, idx + groundGrid + 1});
+				}
+			}
+			ModelMaterial groundMaterial;
+			groundMaterial.Name = "SnowGround";
+			groundMaterial.BaseColor = {0.28f, 0.30f, 0.34f, 1.0f};
+			groundMaterial.Roughness = 0.88f;
+			groundMaterial.Metallic = 0.0f;
+			merged.Materials.push_back(std::move(groundMaterial));
+			const size_t primitiveIndex = merged.Primitives.size();
+			merged.Primitives.push_back(std::move(groundPrimitive));
+			ModelPlacement groundPlacement;
+			groundPlacement.Name = "SnowGround";
+			groundPlacement.Primitive = primitiveIndex;
+			groundPlacement.SurfaceFlags = {1.0f, 0.0f, 0.0f, 0.0f};
+			merged.Placements.push_back(std::move(groundPlacement));
+		}
 		UploadModel(merged);
 		m_Settings = scene.GetRenderSettings();
+		if (snowSettings.Enabled)
+			UpdateSnowField(validatedSnow);
+		else
+			ClearSnowField();
 	}
 
 	void WorldRenderer::UploadModel(const ModelAsset& asset)
@@ -248,6 +333,7 @@ namespace Bellwether
 			instance.Transform = placement.Transform;
 			instance.AlbedoRoughness = {glm::vec3(material.BaseColor), material.Roughness};
 			instance.EmissionMetallic = {material.Emission, material.Metallic};
+			instance.SurfaceFlags = placement.SurfaceFlags;
 			instances.push_back(instance);
 		}
 		commands->close();
@@ -258,6 +344,67 @@ namespace Bellwether
 		m_Instances = std::move(instances);
 		m_Materials = std::move(materials.Materials);
 		m_MaterialSamplerCount = materials.SamplerCount;
+	}
+
+	namespace
+	{
+		void ValidateAffineTransform(const glm::mat4& transform, const char* label)
+		{
+			for (int c = 0; c < 4; ++c)
+				for (int r = 0; r < 4; ++r)
+					if (!std::isfinite(transform[c][r]))
+						throw std::invalid_argument(std::string(label) + " transform contains non-finite values");
+			if (std::abs(transform[0][3]) > 1e-4f || std::abs(transform[1][3]) > 1e-4f ||
+				std::abs(transform[2][3]) > 1e-4f || std::abs(transform[3][3] - 1.0f) > 1e-4f)
+				throw std::invalid_argument(std::string(label) + " transform must be an affine matrix");
+			if (std::abs(glm::determinant(glm::mat3(transform))) < 1e-9f)
+				throw std::invalid_argument(std::string(label) + " transform must be non-singular");
+		}
+	} // namespace
+
+	void WorldRenderer::LoadAsset(const ModelAsset& asset, const RenderSettings& settings, const SnowField* snow)
+	{
+		if (asset.Primitives.empty() || asset.Materials.empty() || asset.Placements.empty())
+			throw std::invalid_argument("Procedural asset requires primitives, materials, and placements");
+		for (size_t i = 0; i < asset.Primitives.size(); ++i)
+		{
+			const auto& prim = asset.Primitives[i];
+			if (prim.Material >= asset.Materials.size())
+				throw std::invalid_argument("Primitive material index out of range");
+			if (prim.Vertices.empty() || prim.Indices.empty())
+				throw std::invalid_argument("Primitive geometry cannot be empty");
+		}
+		for (const auto& placement : asset.Placements)
+		{
+			if (placement.Primitive >= asset.Primitives.size())
+				throw std::invalid_argument("Placement primitive index out of range");
+			ValidateAffineTransform(placement.Transform, "Placement");
+		}
+
+		const RenderSettings previousSettings = GetSettings();
+		SetSettings(settings);
+		try
+		{
+			UploadModel(asset);
+			if (snow)
+				UpdateSnowField(*snow);
+			else
+				ClearSnowField();
+		}
+		catch (...)
+		{
+			SetSettings(previousSettings);
+			throw;
+		}
+	}
+
+	void WorldRenderer::SetInstanceTransform(size_t instanceIndex, const glm::mat4& transform, bool visible)
+	{
+		if (instanceIndex >= m_Instances.size())
+			throw std::out_of_range("Instance index out of range");
+		ValidateAffineTransform(transform, "Instance");
+		m_Instances[instanceIndex].Transform = transform;
+		m_Instances[instanceIndex].Visible = visible;
 	}
 
 } // namespace Bellwether
