@@ -1,0 +1,156 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+struct Node { vec4 Minimum; vec4 Maximum; uvec4 Data; };
+struct Triangle { vec4 A; vec4 B; vec4 C; vec4 Albedo; vec4 Emission; };
+layout(set=0,binding=0,std430) readonly buffer Nodes { Node Data[]; } u_Nodes;
+layout(set=0,binding=1,std430) readonly buffer Triangles { Triangle Data[]; } u_Triangles;
+layout(set=0,binding=2) uniform texture2D u_Depth;
+layout(set=0,binding=3) uniform texture2D u_Normal;
+layout(set=0,binding=4) uniform texture2D u_Albedo;
+layout(set=0,binding=5) uniform textureCube u_Sky;
+layout(set=0,binding=6) uniform textureCube u_Diffuse;
+layout(set=0,binding=7) uniform texture2D u_DiffuseAmbient;
+layout(set=0,binding=128) uniform sampler u_Sampler;
+layout(set=0,binding=384,rgba16f) uniform writeonly image2D u_Output;
+layout(set=0,binding=385,std430) buffer Statistics { uvec4 Values; } u_Statistics;
+layout(set=0,binding=256,std140) uniform CameraData
+{
+    mat4 ViewProjection;
+    mat4 LightViewProjection[2];
+    vec4 CameraPosition;
+    vec4 SunDirection;
+    vec4 SunRadianceFog;
+    vec4 RenderParameters;
+    vec4 EnvironmentParameters;
+    mat4 InverseViewProjection;
+    vec4 PointLightPosRange[4];
+    vec4 PointLightColorIntensity[4];
+} u_Camera;
+layout(push_constant,std430) uniform Parameters
+{
+    vec4 Dimensions; // full width/height, trace distance, reserved
+    uvec4 Scene;    // nodes, triangles, hemisphere samples, reserved
+} u_Parameters;
+const float Pi=3.14159265358979323846;
+struct Hit { float Distance; uint TriangleIndex; bool Found; bool Complete; };
+bool Bounds(vec3 origin,vec3 direction,vec3 minimum,vec3 maximum,float maxDistance)
+{
+    float nearDistance=.008,farDistance=maxDistance;
+    for(int axis=0;axis<3;axis++)
+    {
+        if(abs(direction[axis])<1e-8)
+        {
+            if(origin[axis]<minimum[axis] || origin[axis]>maximum[axis]) return false;
+        }
+        else
+        {
+            float a=(minimum[axis]-origin[axis])/direction[axis];
+            float b=(maximum[axis]-origin[axis])/direction[axis];
+            nearDistance=max(nearDistance,min(a,b)); farDistance=min(farDistance,max(a,b));
+        }
+    }
+    return nearDistance<=farDistance;
+}
+Hit Trace(vec3 origin,vec3 direction,float maximumDistance)
+{
+    atomicAdd(u_Statistics.Values.x,1u);
+    Hit hit=Hit(maximumDistance,0,false,true);
+    uint node=0;
+    // Fixed work cap avoids unbounded GPU dispatches on pathological assets.
+    // Exhaustion rejects this GI sample; it never invents an unoccluded hit.
+    for(uint iteration=0;iteration<4096;iteration++)
+    {
+        if(node>=u_Parameters.Scene.x) { atomicAdd(u_Statistics.Values.y,iteration); return hit; }
+        Node current=u_Nodes.Data[node];
+        if(!Bounds(origin,direction,current.Minimum.xyz,current.Maximum.xyz,hit.Distance))
+        { node=current.Data.z; continue; }
+        if(current.Data.y==0) { node++; continue; }
+        for(uint index=current.Data.x;index<current.Data.x+current.Data.y;index++)
+        {
+            Triangle triangle=u_Triangles.Data[index];
+            vec3 edgeA=triangle.B.xyz-triangle.A.xyz,edgeB=triangle.C.xyz-triangle.A.xyz;
+            vec3 p=cross(direction,edgeB);
+            float determinant=dot(edgeA,p);
+            if(abs(determinant)<1e-8) continue;
+            vec3 delta=origin-triangle.A.xyz;
+            float u=dot(delta,p)/determinant;
+            vec3 q=cross(delta,edgeA);
+            float v=dot(direction,q)/determinant,distance=dot(edgeB,q)/determinant;
+            if(u<0. || v<0. || u+v>1. || distance<.008 || distance>=hit.Distance) continue;
+            hit.Distance=distance; hit.TriangleIndex=index; hit.Found=true;
+        }
+        node=current.Data.z;
+    }
+    hit.Complete=false;
+    atomicAdd(u_Statistics.Values.y,4096u);
+    atomicAdd(u_Statistics.Values.z,1u);
+    return hit;
+}
+vec3 EnvironmentDirection(vec3 direction)
+{
+    float c=u_Camera.EnvironmentParameters.z,s=u_Camera.EnvironmentParameters.w;
+    direction.xz=mat2(c,-s,s,c)*direction.xz; return direction;
+}
+float Hash(uvec2 p)
+{
+    uint state=p.x*1973u+p.y*9277u+89173u; state^=state<<13u;
+    state=state*(state*state*15731u+789221u)+1376312589u;
+    return float(state & 0x00ffffffu)/16777216.;
+}
+void main()
+{
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy),size=imageSize(u_Output);
+    if(any(greaterThanEqual(pixel,size))) return;
+    ivec2 fullPixel=min(pixel*4+ivec2(2),ivec2(u_Parameters.Dimensions.xy)-1);
+    vec2 uv=(vec2(fullPixel)+.5)/u_Parameters.Dimensions.xy;
+    float depth=texelFetch(sampler2D(u_Depth,u_Sampler),fullPixel,0).r;
+    vec4 normalData=texelFetch(sampler2D(u_Normal,u_Sampler),fullPixel,0);
+    if(depth>=1. || normalData.w<.5) { imageStore(u_Output,pixel,vec4(0)); return; }
+    vec3 normal=normalize(normalData.xyz);
+    vec4 material=texelFetch(sampler2D(u_Albedo,u_Sampler),fullPixel,0);
+    vec4 positionH=u_Camera.InverseViewProjection*vec4(uv.x*2.-1.,1.-uv.y*2.,depth,1.);
+    vec3 position=positionH.xyz/positionH.w;
+    vec3 origin=position+normal*.025;
+    vec3 up=abs(normal.z)<.999?vec3(0,0,1):vec3(1,0,0);
+    vec3 tangent=normalize(cross(up,normal)),bitangent=cross(normal,tangent);
+    bool environment=u_Camera.EnvironmentParameters.x>.5;
+    vec3 baseline=environment?textureLod(samplerCube(u_Diffuse,u_Sampler),EnvironmentDirection(normal),0.).rgb*u_Camera.EnvironmentParameters.y:
+        mix(vec3(.10,.15,.23),vec3(.32,.43,.59),normal.y*.5+.5);
+    vec3 sum=vec3(0);
+    uint count=clamp(u_Parameters.Scene.z,1u,8u);
+    float phase=Hash(uvec2(pixel));
+    for(uint sampleIndex=0;sampleIndex<count;sampleIndex++)
+    {
+        float radius=sqrt((float(sampleIndex)+.5)/float(count));
+        float phi=2.*Pi*fract(phase+float(sampleIndex)*.61803398875);
+        vec3 direction=normalize(tangent*(radius*cos(phi))+bitangent*(radius*sin(phi))+normal*sqrt(1.-radius*radius));
+        Hit hit=Trace(origin,direction,u_Parameters.Dimensions.z);
+        if(!hit.Complete) { imageStore(u_Output,pixel,vec4(0)); return; }
+        vec3 incoming=baseline;
+        if(hit.Found)
+        {
+            Triangle triangle=u_Triangles.Data[hit.TriangleIndex];
+            vec3 hitPosition=origin+direction*hit.Distance;
+            vec3 hitNormal=normalize(cross(triangle.B.xyz-triangle.A.xyz,triangle.C.xyz-triangle.A.xyz));
+            if(dot(hitNormal,direction)>0.) hitNormal=-hitNormal;
+            vec3 lightDirection=normalize(u_Camera.SunDirection.xyz);
+            float cosine=max(dot(hitNormal,lightDirection),0.);
+            vec3 direct=vec3(0);
+            if(cosine>0. && any(greaterThan(u_Camera.SunRadianceFog.rgb,vec3(0))))
+            {
+                Hit visibility=Trace(hitPosition+hitNormal*.025,lightDirection,u_Parameters.Dimensions.z);
+                if(!visibility.Complete) { imageStore(u_Output,pixel,vec4(0)); return; }
+                if(!visibility.Found) direct=triangle.Albedo.rgb*(1.-triangle.Albedo.w)*u_Camera.SunRadianceFog.rgb*cosine/Pi;
+            }
+            incoming=triangle.Emission.rgb+direct;
+        }
+        else if(environment)
+            incoming=textureLod(samplerCube(u_Sky,u_Sampler),EnvironmentDirection(direction),0.).rgb*u_Camera.EnvironmentParameters.y;
+        sum+=incoming;
+    }
+    vec3 diffuse=material.rgb;
+    // Replace unoccluded diffuse ambient; preserve raster direct/specular.
+    vec3 ambient=texelFetch(sampler2D(u_DiffuseAmbient,u_Sampler),fullPixel,0).rgb;
+    vec3 correction=environment?sum/float(count)*diffuse-ambient:(sum/float(count)-baseline)*diffuse;
+    imageStore(u_Output,pixel,vec4(clamp(correction,vec3(-65000.),vec3(65000.)),1.));
+}
